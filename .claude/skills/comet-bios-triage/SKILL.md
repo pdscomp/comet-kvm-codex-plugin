@@ -34,6 +34,26 @@ Do not preload board-specific or workload-specific references for unrelated
 BIOS work. The MCP tool schemas are authoritative for exact arguments and
 returned fields.
 
+## Entering the BIOS
+
+When the machine is not already in firmware setup and a reboot is authorized:
+
+1. Send `Ctrl+Alt+Delete`. From a running OS, first check that nothing important
+   is running.
+2. Press `Delete` twice a second, starting immediately. Do not wait for video:
+   the setup window is short and the display often returns too late.
+3. Keep pressing until a screenshot confirms the BIOS is on screen. Do not stop
+   on a timer alone. No signal during POST or memory training is normal.
+4. If an OS bootloader appears instead, use its firmware entry (GRUB: "UEFI
+   Firmware Settings") or start again.
+
+Individual `kvm_send_keys` calls can be too slow or uneven for this cadence. If
+a local helper script that taps at a fixed 0.5 s interval is available, use it,
+then confirm with `kvm_screenshot`.
+
+If GRUB shows but the BIOS gives no video, suspect the KVM's EDID: set it to a
+lower resolution, and check whether another display is taking the output.
+
 ## Firmware operating contract
 
 1. Resolve the intended target and call `bios_observe_state` before planning a

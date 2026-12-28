@@ -12,6 +12,8 @@ import httpx
 import websockets
 import ssl as _ssl
 
+from src.kvm_core.comet import h264_capture
+
 LOG = logging.getLogger("kvm_core.comet")
 
 # US key mapping
@@ -108,6 +110,12 @@ MSD_UPLOAD_TIMEOUT = httpx.Timeout(600.0, connect=30.0)
 CAPTURE_BACKOFF_SCHEDULE = (0.1, 0.2, 0.4, 0.8)
 
 
+# A new session cold-starts the HDMI streamer. For ~5 s it serves a "NO LIVE
+# VIDEO" placeholder (HTTP 200, x-ustreamer-online: false) even with a live signal.
+STREAMER_WARMUP_S = 8.0
+STREAMER_WARMUP_POLL_S = 0.25
+
+
 class CometCaptureError(RuntimeError):
     """Screen capture failed. Session and auth state are left intact."""
 
@@ -172,6 +180,7 @@ class CometClient:
         self.last_capture_error: Optional[str] = None
         self.last_capture_at: Optional[float] = None
         self.capture_retry_count = 0
+        self.warmup_until = 0.0
 
         self.min_down_up_gap = 0.025
         self.inter_char_gap = 0.010
@@ -267,6 +276,7 @@ class CometClient:
             raise RuntimeError(f"WebSocket connection failed: {e}") from e
 
         self._ws_healthy = True
+        self.warmup_until = time.monotonic() + STREAMER_WARMUP_S
         self.watchdog_task = asyncio.create_task(self._watchdog_loop(), name="comet-watchdog")
         self.pinger_task = asyncio.create_task(self._pinger_loop(), name="comet-pinger")
         self.receiver_task = asyncio.create_task(self._receiver_loop(), name="comet-receiver")
@@ -363,6 +373,41 @@ class CometClient:
         self.last_capture_error = error
         self.last_capture_at = time.time()
 
+    async def _snapshot_is_h264(self, r: httpx.Response, url: str, preview: bool) -> bool:
+        if r.status_code == 200:
+            return h264_capture.is_h264(r.content)
+        if r.status_code == 500 and preview:
+            # H.264-only firmware fails to scale a preview; look at the raw snapshot.
+            try:
+                raw = await self.http.get(url, params={"allow_offline": "true"})
+            except httpx.HTTPError:
+                return False
+            return raw.status_code == 200 and h264_capture.is_h264(raw.content)
+        return False
+
+    async def _h264_screenshot(self, preview: bool, max_width: int, quality: int) -> bytes:
+        parsed = urlparse(self.base_url)
+        secure = parsed.scheme == "https"
+        sslctx = None
+        if secure and not self.verify_ssl:
+            sslctx = _ssl.create_default_context()
+            sslctx.check_hostname = False
+            sslctx.verify_mode = _ssl.CERT_NONE
+        try:
+            data = await h264_capture.capture_jpeg(
+                f"{'wss' if secure else 'ws'}://{parsed.netloc}{h264_capture.MEDIA_WS_PATH}",
+                self._auth_headers(),
+                sslctx,
+                max_width=int(max_width) if preview else None,
+                quality=max(1, min(100, int(quality))) if preview else 90,
+            )
+        except Exception as exc:
+            message = f"capture failed: H.264 stream decode: {type(exc).__name__}: {exc}"
+            self._record_capture(False, message)
+            raise CometCaptureError(message) from exc
+        self._record_capture(True)
+        return data
+
     async def get_screenshot(self, preview: bool = True, max_width: int = 1024, quality: int = 60) -> bytes:
         if not self.http:
             raise RuntimeError("Not connected")
@@ -377,10 +422,18 @@ class CometClient:
         for index in range(len(CAPTURE_BACKOFF_SCHEDULE) + 1):
             try:
                 r = await self.http.get(url, params=params)
+                while (
+                    r.headers.get("x-ustreamer-online") == "false"
+                    and time.monotonic() < self.warmup_until
+                ):
+                    await asyncio.sleep(STREAMER_WARMUP_POLL_S)
+                    r = await self.http.get(url, params=params)
             except httpx.HTTPError as exc:
                 self._record_capture(False, f"{type(exc).__name__}: {exc}")
                 raise
             if r.status_code != 503:
+                if await self._snapshot_is_h264(r, url, preview):
+                    return await self._h264_screenshot(preview, max_width, quality)
                 if r.is_error:
                     self._record_capture(False, f"HTTP {r.status_code} from {url}")
                 r.raise_for_status()
